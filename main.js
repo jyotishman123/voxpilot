@@ -6,6 +6,14 @@ const { exec } = require('child_process');
 const fs = require('fs/promises');
 const os = require('os');
 const OpenAI = require('openai');
+const { pool } = require('./db');
+const {
+  listChats,
+  createChat,
+  getChatWithMessages,
+  addMessage,
+  deleteChat,
+} = require('./db/chats');
 
 const full = p => path.resolve(os.homedir(), p);
 
@@ -37,17 +45,41 @@ async function runTool(name, a) {
     (err, out, errOut) => done(err ? errOut || err.message : out || 'Done')));
 }
 
+ipcMain.handle('chats:list', () => listChats());
+ipcMain.handle('chats:get', (_event, chatId) => getChatWithMessages(Number(chatId)));
+ipcMain.handle('chats:create', (_event, title) => createChat(title));
+ipcMain.handle('chats:delete', (_event, chatId) => deleteChat(Number(chatId)));
 
+ipcMain.handle('voice', async (event, payload) => {
+  const isEnvelope = payload && typeof payload === 'object'
+    && !(payload instanceof ArrayBuffer) && !ArrayBuffer.isView(payload);
+  const audioBuffer = Buffer.from(isEnvelope ? payload.audio : payload);
+  const requestedChatId = isEnvelope && payload.chatId ? Number(payload.chatId) : null;
 
-ipcMain.handle('voice', async (event, audio) => {
   const client = new OpenAI();
   const { text } = await client.audio.transcriptions.create({
     model: 'gpt-transcribe',
-    file: await OpenAI.toFile(Buffer.from(audio), 'voice.webm')
+    file: await OpenAI.toFile(audioBuffer, 'voice.webm')
   });
   console.log('Transcribed:', text);
-  event.sender.send('voice:transcription', text);
-  const input = [{ role: 'user', content: text }];
+
+  const existing = requestedChatId ? await getChatWithMessages(requestedChatId) : null;
+  const chat = existing ? existing.chat : await createChat();
+  const { chat: updatedChat } = await addMessage(chat.id, 'user', text);
+
+  event.sender.send('voice:transcription', {
+    chatId: updatedChat.id,
+    title: updatedChat.title,
+    text
+  });
+
+  const history = existing ? existing.messages : [];
+  const input = [
+    ...history.map(m => ({ role: m.role, content: m.content })),
+    { role: 'user', content: text }
+  ];
+  const executedTools = [];
+
   for (let i = 0; i < 8; i++) {
     const res = await client.responses.create({
       model: process.env.OPENAI_MODEL, input, tools,
@@ -55,15 +87,24 @@ ipcMain.handle('voice', async (event, audio) => {
     });
     input.push(...res.output);
     const calls = res.output.filter(o => o.type === 'function_call');
-    if (!calls.length) return { heard: text, reply: res.output_text };
+    if (!calls.length) {
+      const reply = res.output_text;
+      await addMessage(updatedChat.id, 'assistant', reply, executedTools);
+      return { chatId: updatedChat.id, title: updatedChat.title, heard: text, reply };
+    }
     for (const c of calls) {
       let output;
-      try { output = await runTool(c.name, JSON.parse(c.arguments)); }
+      const args = JSON.parse(c.arguments);
+      try { output = await runTool(c.name, args); }
       catch (err) { output = err.message; }
+      executedTools.push({ name: c.name, arguments: args, output });
       input.push({ type: 'function_call_output', call_id: c.call_id, output });
     }
   }
-  return { heard: text, reply: 'Stopped after too many steps.' };
+
+  const fallbackReply = 'Stopped after too many steps.';
+  await addMessage(updatedChat.id, 'assistant', fallbackReply, executedTools);
+  return { chatId: updatedChat.id, title: updatedChat.title, heard: text, reply: fallbackReply };
 });
 
 app.whenReady().then(() => new BrowserWindow({
@@ -71,4 +112,7 @@ app.whenReady().then(() => new BrowserWindow({
   webPreferences: { preload: path.join(__dirname, 'preload.js') }
 }).loadFile('index.html'));
 
-app.on('window-all-closed', () => app.quit());
+app.on('window-all-closed', async () => {
+  await pool.end().catch(() => {});
+  app.quit();
+});
