@@ -1,237 +1,689 @@
 <!doctype html>
 <html lang="en">
+
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>voxpilot</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
-<style>
-  :root { color-scheme: dark; --bg: #17191d; --fg: #fff; --y: #ffcc00;
-          --dim: color-mix(in srgb, var(--fg) 58%, var(--bg));
-          --fill: color-mix(in srgb, var(--fg) 7%, var(--bg));
-          --hover: color-mix(in srgb, var(--fg) 13%, var(--bg)); }
-  * { box-sizing: border-box; }
-  html { background: var(--bg); }
-  body { margin: 0 auto; max-width: 820px; height: 100vh; height: 100dvh; padding: 16px;
-         display: flex; flex-direction: column; gap: 14px; overflow: hidden;
-         background: var(--bg); color: var(--fg);
-         font: 14px/1.65 "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, monospace; }
-  ::selection { background: var(--y); color: var(--bg); }
-  header { font-weight: 700; }
-  header::before { content: "✻ "; color: var(--y); }
-  header small { display: block; font-weight: 400; font-size: 12px; color: var(--dim); }
-  #log { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin;
-         scrollbar-color: var(--hover) transparent; }
-  .msg { position: relative; margin: 0 0 12px; padding: 4px 8px 4px 26px;
-         white-space: pre-wrap; overflow-wrap: anywhere; }
-  .msg::before { content: "●"; position: absolute; left: 6px; color: var(--y); }
-  .you { background: var(--fill); border-radius: 4px; }
-  .you::before { content: ">"; }
-  .hint { color: var(--dim); }
-  .hint::before { content: "#"; }
-  #log:has(.msg:not(.hint)) .hint { display: none; }
-
-  #status { min-height: 23px; color: var(--dim); }
-  #status::before { content: "$ "; color: var(--y); }
-  #status[data-state="listening"] { color: var(--fg); }
-  #status[data-state="listening"]::before { content: "● "; animation: blink 1s steps(1) infinite; }
-  #status[data-state="working"]::before { content: "| "; animation: spin .6s steps(1) infinite; }
-  #status[data-state="muted"]::before { content: "○ "; }
-  #status[data-state="error"] { color: var(--fg); font-weight: 700; }
-  #status[data-state="error"]::before { content: "! "; }
-  #status-text::after { content: "▌"; margin-left: 4px; color: var(--y); animation: blink 1s steps(1) infinite; }
-
-  footer { display: flex; flex-direction: column; gap: 10px; }
-  button, select { font: inherit; color: var(--fg); background: var(--fill);
-         border: 0; border-radius: 6px; min-height: 40px; }
-  button { cursor: pointer; }
-  button:hover:not(:disabled), select:hover:not(:disabled) { background: var(--hover); }
-  :focus-visible { outline: 2px solid var(--y); outline-offset: 2px; }
-  :disabled { opacity: .5; cursor: progress; }
-  #mic { height: 52px; font-weight: 700; }
-  #mic::before { content: "[ "; color: var(--y); }
-  #mic::after { content: " ]"; color: var(--y); }
-  #mic.on, #mic.on:hover { background: var(--y); color: var(--bg); }
-  #mic.on::before, #mic.on::after { color: var(--bg); }
-  #meter { height: 6px; background: repeating-linear-gradient(90deg, var(--fill) 0 8px, transparent 8px 11px); }
-  #meter-fill { height: 100%; background: repeating-linear-gradient(90deg, var(--y) 0 8px, transparent 8px 11px);
-         clip-path: inset(0 calc(100% - var(--level, 0) * 100%) 0 0); }
-  #mic-controls { display: flex; gap: 10px; }
-  #microphone { flex: 1; min-width: 0; padding: 0 10px; }
-  #mute-mic { padding: 0 14px; }
-  #mute-mic[aria-pressed="true"] { color: var(--y); font-weight: 700; }
-
-  @keyframes blink { 50% { opacity: 0; } }
-  @keyframes spin { 25% { content: "/ "; } 50% { content: "— "; } 75% { content: "\\ "; } }
-  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
-</style>
-</head>
-<body>
-<header>voxpilot<small>speak a command, get a reply</small></header>
-<div id="log"><p class="msg hint">Press Start, say a command, then press Stop.</p></div>
-<footer>
-  <div id="status" role="status" aria-live="polite">
-    <span id="status-text">Ready when you are.</span>
-  </div>
-  <div id="meter" aria-hidden="true"><div id="meter-fill"></div></div>
-  <button id="mic">Start</button>
-  <div id="mic-controls">
-    <select id="microphone" aria-label="Microphone input">
-      <option value="">System default microphone</option>
-    </select>
-    <button id="mute-mic" type="button" aria-pressed="false">Mute mic</button>
-  </div>
-</footer>
-<script>
-let rec;
-let audioContext;
-let meterFrame;
-let activeStream;
-let microphoneMuted = false;
-const status = document.getElementById('status');
-const statusText = document.getElementById('status-text');
-const microphone = document.getElementById('microphone');
-const muteMic = document.getElementById('mute-mic');
-const meterFill = document.getElementById('meter-fill');
-
-function add(text, cls = '') {
-  const p = document.createElement('p');
-  p.className = 'msg ' + cls;
-  p.textContent = text;
-  log.append(p);
-  log.scrollTop = log.scrollHeight;
-}
-function button(label, on = false, disabled = false) {
-  mic.textContent = label;
-  mic.className = on ? 'on' : '';
-  mic.disabled = disabled;
-}
-function setStatus(text, state = 'idle') {
-  statusText.textContent = text;
-  status.dataset.state = state;
-}
-function stopMonitoring() {
-  cancelAnimationFrame(meterFrame);
-  meterFrame = undefined;
-  meterFill.style.setProperty('--level', 0);
-  if (audioContext) {
-    const context = audioContext;
-    audioContext = undefined;
-    context.close();
-  }
-}
-function monitorAudio(stream) {
-  const analyser = audioContext.createAnalyser();
-  analyser.fftSize = 256;
-  audioContext.createMediaStreamSource(stream).connect(analyser);
-  const samples = new Uint8Array(analyser.fftSize);
-  const updateMeter = () => {
-    analyser.getByteTimeDomainData(samples);
-    let sum = 0;
-    for (const sample of samples) {
-      const amplitude = (sample - 128) / 128;
-      sum += amplitude * amplitude;
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>voxpilot</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #17191d;
+      --side: #111316;
+      --fg: #fff;
+      --y: #ffcc00;
+      --dim: color-mix(in srgb, var(--fg) 52%, var(--bg));
+      --fill: color-mix(in srgb, var(--fg) 5%, var(--bg));
+      --hover: color-mix(in srgb, var(--fg) 10%, var(--bg));
     }
-    const level = Math.min(1, Math.sqrt(sum / samples.length) * 8);
-    meterFill.style.setProperty('--level', level.toFixed(3));
-    meterFrame = requestAnimationFrame(updateMeter);
-  };
-  updateMeter();
-}
 
-async function refreshMicrophones() {
-  const selected = microphone.value;
-  const devices = (await navigator.mediaDevices.enumerateDevices())
-    .filter(device => device.kind === 'audioinput' && device.deviceId);
-  microphone.replaceChildren(new Option('System default microphone', ''));
-  devices.forEach((device, index) => {
-    microphone.add(new Option(device.label || `Microphone ${index + 1}`, device.deviceId));
-  });
-  microphone.value = devices.some(device => device.deviceId === selected) ? selected : '';
-}
+    * {
+      box-sizing: border-box;
+    }
 
-function speakReply(text) {
-  if (!text || !('speechSynthesis' in window)) return;
-  window.speechSynthesis.cancel();
-  window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
-}
+    body {
+      margin: 0;
+      height: 100vh;
+      height: 100dvh;
+      display: flex;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--fg);
+      font: 13.5px/1.7 "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+    }
 
-function updateMicMute() {
-  muteMic.textContent = microphoneMuted ? 'Unmute mic' : 'Mute mic';
-  muteMic.setAttribute('aria-pressed', String(microphoneMuted));
-  activeStream?.getAudioTracks().forEach(track => { track.enabled = !microphoneMuted; });
-  if (rec?.state === 'recording') {
-    setStatus(microphoneMuted ? 'Microphone muted.' : 'Listening — speak now.',
-      microphoneMuted ? 'muted' : 'listening');
-  } else if (microphoneMuted) {
-    setStatus('Microphone muted.', 'muted');
-  } else if (status.dataset.state === 'muted') {
-    setStatus('Ready when you are.');
-  }
-}
+    ::selection {
+      background: var(--y);
+      color: var(--bg);
+    }
 
-agent.onTranscription(text => add(text, 'you'));
-refreshMicrophones().catch(e => add('Microphone list error: ' + e.message));
-navigator.mediaDevices.addEventListener('devicechange', () => {
-  refreshMicrophones().catch(e => add('Microphone list error: ' + e.message));
-});
-muteMic.onclick = () => {
-  microphoneMuted = !microphoneMuted;
-  updateMicMute();
-};
+    aside {
+      width: 250px;
+      flex: none;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      padding: 20px 12px;
+      background: var(--side);
+    }
 
-mic.onclick = async () => {
-  if (rec?.state === 'recording') { rec.stop(); return; }
-  window.speechSynthesis?.cancel();
-  let stream;
-  try {
-    audioContext = new AudioContext();
-    await audioContext.resume();
-    const audio = microphone.value ? { deviceId: { exact: microphone.value } } : true;
-    stream = await navigator.mediaDevices.getUserMedia({ audio });
-    activeStream = stream;
-    stream.getAudioTracks().forEach(track => { track.enabled = !microphoneMuted; });
-    await refreshMicrophones();
-    microphone.disabled = true;
-    const chunks = [];
-    monitorAudio(stream);
-    rec = new MediaRecorder(stream);
-    rec.ondataavailable = e => chunks.push(e.data);
-    rec.onstop = async () => {
-      stream.getTracks().forEach(t => t.stop());
-      activeStream = undefined;
-      stopMonitoring();
-      button('Working…', false, true);
-      setStatus('Processing your recording…', 'working');
-      try {
-        const recording = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
-        const r = await agent.send(await recording.arrayBuffer());
-        add(r.reply);
-        speakReply(r.reply);
-        setStatus(microphoneMuted ? 'Microphone muted.' : 'Ready when you are.',
-          microphoneMuted ? 'muted' : 'idle');
-      } catch (e) {
-        add('Error: ' + e.message);
-        setStatus('Could not process the recording.', 'error');
+    .brand {
+      padding: 0 8px;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: .04em;
+    }
+
+    .brand::before {
+      content: "✻ ";
+      color: var(--y);
+    }
+
+    .side-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 4px 0 8px;
+    }
+
+    .side-head span {
+      flex: 1;
+      color: var(--dim);
+      font-size: 11px;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+    }
+
+    .icon {
+      width: 32px;
+      height: 32px;
+      display: grid;
+      place-items: center;
+      padding: 0;
+      background: transparent;
+      border: 1px solid var(--y);
+      border-radius: 8px;
+      color: var(--y);
+    }
+
+    .icon svg {
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .icon:hover:not(:disabled) {
+      background: var(--y);
+      color: var(--bg);
+    }
+
+    #chat-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      scrollbar-width: thin;
+      scrollbar-color: var(--hover) transparent;
+    }
+
+    #chat-list:empty::before {
+      content: "No chats yet";
+      padding: 0 8px;
+      color: var(--dim);
+    }
+
+    .chat {
+      flex: none;
+      text-align: left;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--dim);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .chat:hover {
+      background: var(--fill);
+      color: var(--fg);
+    }
+
+    .chat[aria-current="true"] {
+      background: var(--hover);
+      color: var(--fg);
+    }
+
+    .chat[aria-current="true"]::before {
+      content: "› ";
+      color: var(--y);
+      font-weight: 700;
+    }
+
+    main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 24px 20px 20px;
+      gap: 14px;
+    }
+
+    #log,
+    footer {
+      width: min(760px, 100%);
+    }
+
+    #log {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--hover) transparent;
+    }
+
+    .msg {
+      position: relative;
+      margin: 0 0 18px;
+      padding: 4px 14px 4px 32px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .msg::before {
+      content: "●";
+      position: absolute;
+      left: 10px;
+      color: var(--y);
+    }
+
+    .you {
+      background: var(--fill);
+      border-radius: 10px;
+      padding-block: 10px;
+    }
+
+    .you::before {
+      content: ">";
+    }
+
+    .hint {
+      margin-top: 24vh;
+      padding: 0;
+      text-align: center;
+      color: var(--dim);
+    }
+
+    .hint::before {
+      content: "✻";
+      position: static;
+      display: block;
+      font-size: 34px;
+    }
+
+    #log:has(.msg:not(.hint)) .hint {
+      display: none;
+    }
+
+    footer {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 16px;
+      background: var(--side);
+      border-radius: 16px;
+      box-shadow: 0 18px 50px #0007;
+    }
+
+    #status {
+      min-height: 23px;
+      color: var(--dim);
+    }
+
+    #status::before {
+      content: "$ ";
+      color: var(--y);
+    }
+
+    #status[data-state="listening"] {
+      color: var(--fg);
+    }
+
+    #status[data-state="listening"]::before {
+      content: "● ";
+      animation: blink 1s steps(1) infinite;
+    }
+
+    #status[data-state="working"]::before {
+      content: "| ";
+      animation: spin .6s steps(1) infinite;
+    }
+
+    #status[data-state="muted"]::before {
+      content: "○ ";
+    }
+
+    #status[data-state="error"] {
+      color: var(--fg);
+      font-weight: 700;
+    }
+
+    #status[data-state="error"]::before {
+      content: "! ";
+    }
+
+    #status-text::after {
+      content: "▌";
+      margin-left: 4px;
+      color: var(--y);
+      animation: blink 1s steps(1) infinite;
+    }
+
+    button,
+    select {
+      font: inherit;
+      color: var(--fg);
+      background: var(--fill);
+      border: 0;
+      border-radius: 10px;
+      min-height: 40px;
+      cursor: pointer;
+      transition: background .15s, color .15s;
+    }
+
+    .icon {
+      min-height: 32px;
+    }
+
+    #mic:hover:not(:disabled),
+    select:hover:not(:disabled),
+    #mute-mic:hover {
+      background: var(--hover);
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--y);
+      outline-offset: 2px;
+    }
+
+    :disabled {
+      opacity: .35;
+      cursor: default;
+    }
+
+    #mic {
+      height: 52px;
+      font-weight: 700;
+      letter-spacing: .06em;
+    }
+
+    #mic::before {
+      content: "[ ";
+      color: var(--y);
+    }
+
+    #mic::after {
+      content: " ]";
+      color: var(--y);
+    }
+
+    #mic.on,
+    #mic.on:hover:not(:disabled) {
+      background: var(--y);
+      color: var(--bg);
+    }
+
+    #mic.on::before,
+    #mic.on::after {
+      color: var(--bg);
+    }
+
+    #meter {
+      height: 4px;
+      background: repeating-linear-gradient(90deg, var(--hover) 0 8px, transparent 8px 11px);
+    }
+
+    #meter-fill {
+      height: 100%;
+      background: repeating-linear-gradient(90deg, var(--y) 0 8px, transparent 8px 11px);
+      clip-path: inset(0 calc(100% - var(--level, 0) * 100%) 0 0);
+    }
+
+    #mic-controls {
+      display: flex;
+      gap: 10px;
+    }
+
+    #microphone {
+      flex: 1;
+      min-width: 0;
+      padding: 0 10px;
+    }
+
+    #mute-mic {
+      padding: 0 14px;
+    }
+
+    #mute-mic[aria-pressed="true"] {
+      color: var(--y);
+      font-weight: 700;
+    }
+
+    @media (max-width: 640px) {
+      aside {
+        width: 150px;
+        padding: 16px 8px;
       }
-      microphone.disabled = false;
-      button('Start');
+
+      main {
+        padding: 12px;
+      }
+
+      #mic-controls {
+        flex-direction: column;
+      }
+
+      #microphone {
+        flex: none;
+      }
+    }
+
+    @keyframes blink {
+      50% {
+        opacity: 0;
+      }
+    }
+
+    @keyframes spin {
+      25% {
+        content: "/ ";
+      }
+
+      50% {
+        content: "— ";
+      }
+
+      75% {
+        content: "\\ ";
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+
+      *,
+      *::before,
+      *::after {
+        animation: none !important;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <aside>
+    <div class="brand">voxpilot</div>
+    <div class="side-head">
+      <span>Chats</span>
+      <button id="new-chat" class="icon" type="button" aria-label="New chat" title="New chat">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 5v14M5 12h14" />
+        </svg>
+      </button>
+      <button id="delete-chat" class="icon" type="button" aria-label="Delete chat" title="Delete chat" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" />
+        </svg>
+      </button>
+    </div>
+    <nav id="chat-list" aria-label="Chat history"></nav>
+  </aside>
+  <main>
+    <div id="log">
+      <p class="msg hint">Press Start, say a command, then press Stop.</p>
+    </div>
+    <footer>
+      <div id="status" role="status" aria-live="polite">
+        <span id="status-text">Ready when you are.</span>
+      </div>
+      <div id="meter" aria-hidden="true">
+        <div id="meter-fill"></div>
+      </div>
+      <button id="mic">Start</button>
+      <div id="mic-controls">
+        <select id="microphone" aria-label="Microphone input">
+          <option value="">System default microphone</option>
+        </select>
+        <button id="mute-mic" type="button" aria-pressed="false">Mute mic</button>
+      </div>
+    </footer>
+  </main>
+  <script>
+    let rec;
+    let audioContext;
+    let meterFrame;
+    let activeStream;
+    let microphoneMuted = false;
+    let currentChatId = null;
+    const log = document.getElementById('log');
+    const status = document.getElementById('status');
+    const statusText = document.getElementById('status-text');
+    const microphone = document.getElementById('microphone');
+    const muteMic = document.getElementById('mute-mic');
+    const meterFill = document.getElementById('meter-fill');
+    const chatList = document.getElementById('chat-list');
+    const newChatBtn = document.getElementById('new-chat');
+    const deleteChatBtn = document.getElementById('delete-chat');
+
+    function clearLog() {
+      const hint = document.createElement('p');
+      hint.className = 'msg hint';
+      hint.textContent = 'Press Start, say a command, then press Stop.';
+      log.replaceChildren(hint);
+    }
+
+    function add(text, cls = '') {
+      const p = document.createElement('p');
+      p.className = 'msg ' + cls;
+      p.textContent = text;
+      log.append(p);
+      log.scrollTop = log.scrollHeight;
+    }
+    function button(label, on = false, disabled = false) {
+      mic.textContent = label;
+      mic.className = on ? 'on' : '';
+      mic.disabled = disabled;
+    }
+    function setStatus(text, state = 'idle') {
+      statusText.textContent = text;
+      status.dataset.state = state;
+    }
+    function stopMonitoring() {
+      cancelAnimationFrame(meterFrame);
+      meterFrame = undefined;
+      meterFill.style.setProperty('--level', 0);
+      if (audioContext) {
+        const context = audioContext;
+        audioContext = undefined;
+        context.close();
+      }
+    }
+    function monitorAudio(stream) {
+      const analyser = audioContext.createAnalyser();
+      analyser.fftSize = 256;
+      audioContext.createMediaStreamSource(stream).connect(analyser);
+      const samples = new Uint8Array(analyser.fftSize);
+      const updateMeter = () => {
+        analyser.getByteTimeDomainData(samples);
+        let sum = 0;
+        for (const sample of samples) {
+          const amplitude = (sample - 128) / 128;
+          sum += amplitude * amplitude;
+        }
+        const level = Math.min(1, Math.sqrt(sum / samples.length) * 8);
+        meterFill.style.setProperty('--level', level.toFixed(3));
+        meterFrame = requestAnimationFrame(updateMeter);
+      };
+      updateMeter();
+    }
+
+    async function refreshMicrophones() {
+      const selected = microphone.value;
+      const devices = (await navigator.mediaDevices.enumerateDevices())
+        .filter(device => device.kind === 'audioinput' && device.deviceId);
+      microphone.replaceChildren(new Option('System default microphone', ''));
+      devices.forEach((device, index) => {
+        microphone.add(new Option(device.label || `Microphone ${index + 1}`, device.deviceId));
+      });
+      microphone.value = devices.some(device => device.deviceId === selected) ? selected : '';
+    }
+
+    function speakReply(text) {
+      if (!text || !('speechSynthesis' in window)) return;
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+    }
+
+    function updateMicMute() {
+      muteMic.textContent = microphoneMuted ? 'Unmute mic' : 'Mute mic';
+      muteMic.setAttribute('aria-pressed', String(microphoneMuted));
+      activeStream?.getAudioTracks().forEach(track => { track.enabled = !microphoneMuted; });
+      if (rec?.state === 'recording') {
+        setStatus(microphoneMuted ? 'Microphone muted.' : 'Listening — speak now.',
+          microphoneMuted ? 'muted' : 'listening');
+      } else if (microphoneMuted) {
+        setStatus('Microphone muted.', 'muted');
+      } else if (status.dataset.state === 'muted') {
+        setStatus('Ready when you are.');
+      }
+    }
+
+    function markActiveChat() {
+      for (const item of chatList.children) {
+        item.setAttribute('aria-current', String(Number(item.dataset.id) === Number(currentChatId)));
+      }
+      deleteChatBtn.disabled = !currentChatId;
+    }
+
+    async function refreshChatList(selectedId = currentChatId) {
+      const chats = await agent.listChats();
+      chatList.replaceChildren(...chats.map(chat => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'chat';
+        item.dataset.id = chat.id;
+        item.textContent = item.title = chat.title || `Chat #${chat.id}`;
+        item.onclick = () => {
+          openChat(chat.id).catch(e => add('Chat load error: ' + e.message));
+        };
+        return item;
+      }));
+      const hasSelected = selectedId && chats.some(c => c.id === Number(selectedId));
+      currentChatId = hasSelected ? Number(selectedId) : null;
+      markActiveChat();
+      return chats;
+    }
+
+    async function openChat(chatId) {
+      if (!chatId) {
+        currentChatId = null;
+        markActiveChat();
+        clearLog();
+        return;
+      }
+      const data = await agent.getChat(Number(chatId));
+      if (!data) {
+        await refreshChatList(null);
+        clearLog();
+        return;
+      }
+      currentChatId = data.chat.id;
+      markActiveChat();
+      clearLog();
+      for (const message of data.messages) {
+        add(message.content, message.role === 'user' ? 'you' : '');
+      }
+    }
+
+    agent.onTranscription(payload => {
+      const text = typeof payload === 'string' ? payload : payload.text;
+      if (payload && typeof payload === 'object' && payload.chatId) {
+        currentChatId = payload.chatId;
+        refreshChatList(payload.chatId).catch(e => add('Chat list error: ' + e.message));
+      }
+      add(text, 'you');
+    });
+
+    newChatBtn.onclick = () => {
+      openChat(null).catch(e => add('New chat error: ' + e.message));
     };
-    rec.start();
-    setStatus(microphoneMuted ? 'Microphone muted.' : 'Listening — speak now.',
-      microphoneMuted ? 'muted' : 'listening');
-    button('Stop', true);
-  } catch (e) {
-    stream?.getTracks().forEach(t => t.stop());
-    activeStream = undefined;
-    stopMonitoring();
-    add('Microphone error: ' + e.message);
-    setStatus('Microphone unavailable. Check your device or permissions.', 'error');
-    microphone.disabled = false;
-    button('Start');
-  }
-};
-</script>
+    deleteChatBtn.onclick = async () => {
+      if (!currentChatId) return;
+      try {
+        await agent.deleteChat(currentChatId);
+        const remaining = await refreshChatList(null);
+        await openChat(remaining.length ? remaining[0].id : null);
+      } catch (e) {
+        add('Delete chat error: ' + e.message);
+      }
+    };
+
+    refreshChatList()
+      .then(chats => (chats.length ? openChat(chats[0].id) : undefined))
+      .catch(e => add('Database error: ' + e.message));
+
+    refreshMicrophones().catch(e => add('Microphone list error: ' + e.message));
+    navigator.mediaDevices.addEventListener('devicechange', () => {
+      refreshMicrophones().catch(e => add('Microphone list error: ' + e.message));
+    });
+    muteMic.onclick = () => {
+      microphoneMuted = !microphoneMuted;
+      updateMicMute();
+    };
+
+    mic.onclick = async () => {
+      if (rec?.state === 'recording') { rec.stop(); return; }
+      window.speechSynthesis?.cancel();
+      let stream;
+      try {
+        audioContext = new AudioContext();
+        await audioContext.resume();
+        const audio = microphone.value ? { deviceId: { exact: microphone.value } } : true;
+        stream = await navigator.mediaDevices.getUserMedia({ audio });
+        activeStream = stream;
+        stream.getAudioTracks().forEach(track => { track.enabled = !microphoneMuted; });
+        await refreshMicrophones();
+        microphone.disabled = true;
+        const chunks = [];
+        monitorAudio(stream);
+        rec = new MediaRecorder(stream);
+        rec.ondataavailable = e => chunks.push(e.data);
+        rec.onstop = async () => {
+          stream.getTracks().forEach(t => t.stop());
+          activeStream = undefined;
+          stopMonitoring();
+          button('Working…', false, true);
+          setStatus('Processing your recording…', 'working');
+          try {
+            const recording = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+            const r = await agent.send(await recording.arrayBuffer(), currentChatId);
+            if (r.chatId) {
+              await refreshChatList(r.chatId);
+            }
+            add(r.reply);
+            speakReply(r.reply);
+            setStatus(microphoneMuted ? 'Microphone muted.' : 'Ready when you are.',
+              microphoneMuted ? 'muted' : 'idle');
+          } catch (e) {
+            add('Error: ' + e.message);
+            setStatus('Could not process the recording.', 'error');
+          }
+          microphone.disabled = false;
+          button('Start');
+        };
+        rec.start();
+        setStatus(microphoneMuted ? 'Microphone muted.' : 'Listening — speak now.',
+          microphoneMuted ? 'muted' : 'listening');
+        button('Stop', true);
+      } catch (e) {
+        stream?.getTracks().forEach(t => t.stop());
+        activeStream = undefined;
+        stopMonitoring();
+        add('Microphone error: ' + e.message);
+        setStatus('Microphone unavailable. Check your device or permissions.', 'error');
+        microphone.disabled = false;
+        button('Start');
+      }
+    };
+  </script>
 </body>
+
 </html>
