@@ -39,13 +39,14 @@ async function runTool(name, a) {
 
 
 
-ipcMain.handle('voice', async (_e, audio) => {
+ipcMain.handle('voice', async (event, audio) => {
   const client = new OpenAI();
   const { text } = await client.audio.transcriptions.create({
     model: 'gpt-transcribe',
     file: await OpenAI.toFile(Buffer.from(audio), 'voice.webm')
   });
-  console.log("TEXT")
+  console.log('Transcribed:', text);
+  event.sender.send('voice:transcription', text);
   const input = [{ role: 'user', content: text }];
   for (let i = 0; i < 8; i++) {
     const res = await client.responses.create({
