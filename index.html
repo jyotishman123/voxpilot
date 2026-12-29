@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice agent</title>
+<style>
+  :root { color-scheme: dark; --bg: #070a1c; --ink: #e8ecff; --dim: #8f98c4;
+          --cyan: #38e8ff; --violet: #8b5cff; --hot: #ff4f9a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column;
+         overflow: hidden; color: var(--ink);
+         font: 15px/1.55 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+         background:
+           radial-gradient(ellipse 80% 55% at 50% 108%, #3a1d8a88, transparent),
+           radial-gradient(ellipse 60% 40% at 50% -10%, #0b5c8a55, transparent),
+           var(--bg); }
+  header { display: flex; align-items: center; justify-content: center; gap: 10px;
+           padding: 16px; font-weight: 600; letter-spacing: .02em; }
+  header::before { content: ""; width: 12px; height: 12px; transform: rotate(45deg);
+           background: linear-gradient(135deg, var(--cyan), var(--violet));
+           box-shadow: 0 0 14px var(--cyan); }
+  #log { flex: 1; min-height: 0; overflow-y: auto; width: min(720px, 100%); margin: 0 auto;
+         padding: 16px; display: flex; flex-direction: column; gap: 12px;
+         scrollbar-width: thin; scrollbar-color: #8b5cff66 transparent; }
+  .msg { margin: 0; max-width: 85%; align-self: flex-start; padding: 11px 16px;
+         white-space: pre-wrap; overflow-wrap: anywhere;
+         border: 1px solid #8b9bff2e; border-radius: 4px 18px 18px 18px;
+         background: #ffffff0a; backdrop-filter: blur(12px); animation: in .3s ease-out; }
+  .you { align-self: flex-end; border-radius: 18px 4px 18px 18px; border-color: #38e8ff55;
+         background: linear-gradient(135deg, #38e8ff24, #8b5cff3d); }
+  .hint { align-self: center; margin: auto 0; text-align: center; border: 0;
+          background: none; color: var(--dim); font-size: 17px; }
+  #log:has(.msg:not(.hint)) .hint { display: none; }
+
+  footer { display: flex; flex-direction: column; align-items: center; gap: 22px;
+           padding: 30px 16px 24px; }
+  #mic { --level: 0; position: relative; isolation: isolate; width: 104px; height: 104px;
+         border: 0; border-radius: 50%; cursor: pointer; font-size: 16px; font-weight: 600;
+         font-family: inherit; color: #fff;
+         background: radial-gradient(circle at 35% 28%, #7ff3ff, #4a6bff 45%, #3b1691 100%);
+         box-shadow: 0 0 34px #6a6bff99, inset 0 0 22px #fff3;
+         text-shadow: 0 1px 6px #0009; transform: scale(calc(1 + var(--level) * .12)); }
+  #mic::before, #mic::after { content: ""; position: absolute; border-radius: 50%;
+         pointer-events: none; }
+  #mic::before { inset: -10px; padding: 2px;
+         background: conic-gradient(var(--cyan), transparent 30%, var(--violet) 60%, transparent 85%, var(--cyan));
+         mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+         mask-composite: exclude; animation: spin 7s linear infinite; }
+  #mic::after { inset: -18px; z-index: -1; opacity: calc(.15 + var(--level));
+         background: radial-gradient(circle, var(--violet) 40%, transparent 70%);
+         transform: scale(calc(1 + var(--level) * .7)); }
+  #mic:hover:not(:disabled) { filter: brightness(1.15); }
+  #mic:focus-visible { outline: 2px solid var(--ink); outline-offset: 16px; }
+  #mic.on { background: radial-gradient(circle at 35% 28%, #ffc0dc, var(--hot) 45%, #6d1260 100%);
+         box-shadow: 0 0 44px #ff4f9aaa, inset 0 0 22px #fff3; }
+  #mic.on::after { background: radial-gradient(circle, var(--hot) 40%, transparent 70%); }
+  #mic:disabled { cursor: progress; }
+  #mic:disabled::before { animation-duration: .9s; }
+  #status { min-height: 24px; text-align: center; color: var(--dim); }
+  #status[data-state="listening"], #status[data-state="error"] { color: #ff8fbe; }
+  #status[data-state="working"] { color: var(--cyan); }
+
+  @keyframes spin { to { rotate: 1turn; } }
+  @keyframes in { from { opacity: 0; translate: 0 8px; } }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; }
+    #mic, #mic::after { transform: none; }
+  }
+</style>
+</head>
+<body>
+<header>Voice agent</header>
+<div id="log"><p class="msg hint">Press Start, say a command, then press Stop.</p></div>
+<footer>
+  <button id="mic">Start</button>
+  <div id="status" role="status" aria-live="polite">
+    <span id="status-text">Ready when you are.</span>
+  </div>
+</footer>
+<script>
+let rec;
+let audioContext;
+let meterFrame;
+const status = document.getElementById('status');
+const statusText = document.getElementById('status-text');
+
+function add(text, cls = '') {
+  const p = document.createElement('p');
+  p.className = 'msg ' + cls;
+  p.textContent = text;
+  log.append(p);
+  log.scrollTop = log.scrollHeight;
+}
+function button(label, on = false, disabled = false) {
+  mic.textContent = label;
+  mic.className = on ? 'on' : '';
+  mic.disabled = disabled;
+}
+function setStatus(text, state = 'idle') {
+  statusText.textContent = text;
+  status.dataset.state = state;
+}
+function stopMonitoring() {
+  cancelAnimationFrame(meterFrame);
+  meterFrame = undefined;
+  mic.style.setProperty('--level', 0);
+  if (audioContext) {
+    const context = audioContext;
+    audioContext = undefined;
+    context.close();
+  }
+}
+function monitorAudio(stream) {
+  const analyser = audioContext.createAnalyser();
+  analyser.fftSize = 256;
+  audioContext.createMediaStreamSource(stream).connect(analyser);
+  const samples = new Uint8Array(analyser.fftSize);
+  const updateMeter = () => {
+    analyser.getByteTimeDomainData(samples);
+    let sum = 0;
+    for (const sample of samples) {
+      const amplitude = (sample - 128) / 128;
+      sum += amplitude * amplitude;
+    }
+    const level = Math.min(1, Math.sqrt(sum / samples.length) * 8);
+    mic.style.setProperty('--level', level.toFixed(3));
+    meterFrame = requestAnimationFrame(updateMeter);
+  };
+  updateMeter();
+}
+
+mic.onclick = async () => {
+  if (rec?.state === 'recording') { rec.stop(); return; }
+  let stream;
+  try {
+    audioContext = new AudioContext();
+    await audioContext.resume();
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const chunks = [];
+    monitorAudio(stream);
+    rec = new MediaRecorder(stream);
+    rec.ondataavailable = e => chunks.push(e.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      stopMonitoring();
+      button('Working…', false, true);
+      setStatus('Processing your recording…', 'working');
+      try {
+        const r = await agent.send(await new Blob(chunks).arrayBuffer());
+        add(r.heard, 'you');
+        add(r.reply);
+        setStatus('Ready when you are.');
+      } catch (e) {
+        add('Error: ' + e.message);
+        setStatus('Could not process the recording.', 'error');
+      }
+      button('Start');
+    };
+    rec.start();
+    setStatus('Listening — speak now.', 'listening');
+    button('Stop', true);
+  } catch (e) {
+    stream?.getTracks().forEach(t => t.stop());
+    stopMonitoring();
+    add('Microphone error: ' + e.message);
+    setStatus('Microphone unavailable. Check your device or permissions.', 'error');
+    button('Start');
+  }
+};
+</script>
+</body>
+</html>
