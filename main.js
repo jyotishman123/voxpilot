@@ -61,8 +61,7 @@ ipcMain.handle('voice', async (event, payload) => {
     model: 'gpt-transcribe',
     file: await OpenAI.toFile(audioBuffer, 'voice.webm')
   });
-  console.log('Transcribed:', text);
-
+ 
   const existing = requestedChatId ? await getChatWithMessages(requestedChatId) : null;
   const chat = existing ? existing.chat : await createChat();
   const { chat: updatedChat } = await addMessage(chat.id, 'user', text);
@@ -81,11 +80,13 @@ ipcMain.handle('voice', async (event, payload) => {
   const executedTools = [];
 
   for (let i = 0; i < 8; i++) {
+     
     const res = await client.responses.create({
       model: process.env.OPENAI_MODEL, input, tools,
       instructions: `You control a Windows PC. Home folder: ${os.homedir()}`
     });
     input.push(...res.output);
+    // console.log("This is the response from gpt model: ", res.output, os.homedir());
     const calls = res.output.filter(o => o.type === 'function_call');
     if (!calls.length) {
       const reply = res.output_text;
